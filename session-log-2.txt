@@ -1,0 +1,339 @@
+================================================================================
+SESSION LOG - Budget calculator (Expo / React Native app)
+Date:        Monday, 30 November 2026, 17:15 - 19:07
+Project:     C:\Users\Thomas Wolf\Documents\Notes\Kean\Fall 2026\
+             Mobile Application Development\hackathon\college-budget-manager
+Environment: Expo SDK 58 (React Native 0.88 / React 19.3), Expo Router,
+             TypeScript, AsyncStorage 2.2.0, Node v24.21.0 (Windows node.exe
+             invoked from WSL), npm 11.19.0
+Agents:      plan (17:15-17:23) -> build (17:23-18:47)
+Session ID:  ses_dd178fd81ffe98DPQT7iu24Opk
+             126,683 input / 56,282 output tokens, 100 messages
+================================================================================
+
+
+--------------------------------------------------------------------------------
+STEP 1 - Explore and plan (agent: plan)
+--------------------------------------------------------------------------------
+[1.1] USER: "For this app, we will make an application that calculates a
+      budget. Users will first input their budget, and then input any expenses
+      that will be made that month (for example, $30 gas 4 times a month). It
+      will then input the total amount of money left over."
+
+[1.2] EXPLORED the project before proposing anything:
+        - root:          Express + Prisma/SQLite backend (app.ts, routes/,
+                         api/, prisma/, Jade views) - built in the previous
+                         session (see session-log.txt)
+        - college-budget-manager/: Expo SDK 58 app, Expo Router, still on the
+                         default starter screens (Home/Explore tabs)
+        - read AGENTS.md (project rules), session-log.txt, theme.ts,
+          app-tabs.tsx, index.tsx, _layout.tsx, explore.tsx, tsconfig.json
+
+[1.3] ASKED 3 questions (17:18). USER ANSWERED:
+        Target platform  -> Expo mobile app
+        Persistence      -> Local storage only (AsyncStorage)
+        Navigation style -> Single scrollable screen
+
+[1.4] PROPOSED the 6-part plan (17:20):
+        1. src/lib/budget.ts        data model + pure calculation helpers
+        2. src/hooks/use-budget.ts  AsyncStorage persistence
+        3. rewrite src/app/index.tsx as one scrollable Budget screen
+        4. src/components/          money-input, expense-form, expense-list,
+                                    results-card (+ theme colors)
+        5. navigation cleanup       single screen, no tab bar
+        6. verify                   tsc, lint, expo-doctor, smoke test
+
+
+--------------------------------------------------------------------------------
+STEP 2 - Single-tab revision and agent switch
+--------------------------------------------------------------------------------
+[2.1] USER: "drop to single tab" -> plan revised (17:22):
+        - _layout.tsx: AppTabs -> plain Stack, no tab bar
+        - delete explore.tsx, app-tabs.tsx, app-tabs.web.tsx, tab icon assets
+        - drop BottomTabInset padding from the home screen
+        Out of scope: backend/login sync, multi-month history, charts.
+
+[2.2] 17:23:21 AGENT SWITCHED plan -> build (Plan-mode restrictions lifted).
+
+
+--------------------------------------------------------------------------------
+STEP 3 - Data model and logic (user: "build the data model and logic first")
+--------------------------------------------------------------------------------
+[3.1] CREATED college-budget-manager/src/lib/budget.ts (dependency-free):
+
+        type Expense     = { id, name, cost, frequency }   // $30 x 4 / month
+        type BudgetState = { budget, expenses }
+        type BudgetSummary = { budget, totalExpenses, leftover, overBudget }
+
+        roundCents, monthlyCost, totalExpenses, leftover, summarize
+        formatCurrency  -> Intl.NumberFormat -> "$1,234.50"
+        createExpense (unique id, trimmed name), updateExpense, removeExpense
+        isValidAmount / isValidCost / isValidFrequency / isValidName
+        parseAmount / parseFrequency  -> accept "30", "$30", "1,234.56",
+                                         return null on junk
+
+[3.2] VERIFICATION - typecheck:
+        npx tsc --noEmit -> 3 errors, all pre-existing starter-template issues
+        (app-tabs.web.tsx / animated-icon.web.tsx / theme.ts), none in budget.ts
+
+[3.3] VERIFICATION - functional test (node assertions):
+        - compiled budget.ts standalone:
+          npx tsc src/lib/budget.ts --ignoreConfig --outDir /tmp/opencode/
+          budget-test --module commonjs --target es2020 --strict --skipLibCheck
+        - wrote test.js: 60+ assertions (rounding, gas/rent/coffee scenario,
+          formatting, validation, parsing, id uniqueness)
+
+[3.4] NODE PATH PROBLEM AND FIX:
+        - `node` is NOT on the WSL PATH; no node under /usr/bin, no nvm,
+          no bun/deno.
+        - Windows Node is "/mnt/c/Program Files/nodejs/node.exe".
+        - Windows node cannot see WSL /tmp: WSL /tmp maps to C:\tmp, so the
+          compiled files were written to C:\tmp\opencode\budget-test.
+        - Final recipe used throughout the session:
+
+            npx tsc src/lib/budget.ts --ignoreConfig --outDir /tmp/opencode/
+              budget-test --module commonjs --target es2020 --strict
+              --skipLibCheck
+            cp /tmp/opencode/budget-test/*.js /mnt/c/tmp/opencode/budget-test/
+            "/mnt/c/Program Files/nodejs/node.exe" \
+                'C:\tmp\opencode\budget-test\test.js'
+            rm -rf /mnt/c/tmp/opencode
+
+[3.5] TEST RESULTS
+        ---------------------------------------------------------------------
+        roundCents(0.1 + 0.2)            -> 0.3
+        $1,500 budget, Gas $30x4 / Rent
+          / Coffee                        -> expenses $954, leftover $546
+        $500 budget, same expenses        -> over budget by $454
+        currency formatting, validation,
+        parseAmount/parseFrequency,
+        id uniqueness                     -> all pass
+
+
+--------------------------------------------------------------------------------
+STEP 4 - Persistence (user: "do step 2 now")
+--------------------------------------------------------------------------------
+[4.1] RAN `npx expo install @react-native-async-storage/async-storage`
+      -> 2.2.0 (SDK 58-compatible, iOS/Android/web).
+
+[4.2] ADDED sanitizeState(raw): BudgetState to src/lib/budget.ts
+      - non-object / garbage JSON -> empty state, never throws
+      - negative / NaN / string budget -> 0
+      - invalid expense rows (empty name, cost <= 0, frequency < 1) dropped
+      - missing ids regenerated, duplicate ids de-duplicated, names trimmed,
+        costs rounded to cents
+      Kept in budget.ts (not the hook) so it stays testable in plain node.
+
+[4.3] CREATED src/hooks/use-budget.ts
+      - storage key '@college-budget-manager/budget-v1'
+      - reads once on mount, exposes `ready` to gate the UI
+      - writes on every change, skipping no-op writes; write failures are
+        non-fatal (state stays in memory)
+      - API: ready, state, summary (memoized), setBudget, addExpense
+        (returns null if invalid), editExpense (no-op on invalid), deleteExpense,
+        reset; mutators are useCallback-stable
+
+[4.4] VERIFICATION
+        npx tsc --noEmit         -> same 3 pre-existing errors only
+        test2.js                  -> 30+ sanitizeState assertions + full
+                                      regression of the step-3 tests, all pass
+        npx eslint both files     -> clean
+      Two hiccups (both fixed in the TEST, not the code):
+        - a path mistake (ran from /tmp before discovering C:\tmp)
+        - wrong expectation: 1500.505 rounds to 1500.51, not 1500.5
+
+[4.5] SIDE EFFECT: `npx expo lint` bootstrapped ESLint 9 + eslint-config-expo
+      and created eslint.config.js (17:45) - normal for this template. Its own
+      version check then failed, so lint was run as `npx eslint` directly.
+
+
+--------------------------------------------------------------------------------
+STEP 5 - Screen UI and components (user: "build step 3 now")
+--------------------------------------------------------------------------------
+[5.1] READ the reusable themed components (themed-text, themed-view, hint-row)
+      and, as required by AGENTS.md, checked current Expo docs first:
+      docs.expo.dev/versions/v58.0.0/, docs.expo.dev/llms.txt, and the
+      keyboard-handling guide -> SDK 58 = RN 0.88 / React 19.3,
+      KeyboardAvoidingView behavior="padding" on both platforms.
+
+[5.2] EDITED src/constants/theme.ts - added semantic colors to BOTH palettes:
+      success '#15803D', danger '#B91C1C', accent '#2563EB', onAccent '#ffffff'
+
+[5.3] CREATED 4 components (src/components/)
+        money-input.tsx    $-prefixed currency field, decimal-pad keyboard,
+                           error slot; parent owns the raw text so partial
+                           input like "15." is never reformatted mid-typing
+        expense-form.tsx   add/edit form (name, cost per time, times/month),
+                           field validation, live "$120.00 / month" preview,
+                           clears after add, keeps values on cancel in edit
+        expense-list.tsx   rows with "$30.00 x 4 / month" + monthly subtotal,
+                           Edit/Delete; confirm dialog on native, direct delete
+                           on web (RNW has no Alert); empty state
+        results-card.tsx   Budget / Total expenses / Money left over;
+                           green positive, red "Over budget by $X" negative
+
+[5.4] REWROTE src/app/index.tsx as the single scrollable Budget screen
+      Sections: Monthly budget field -> Expenses (form + list + running
+      "Total expenses" row) -> Results card. Loading state while AsyncStorage
+      hydrates; stored budget fills the field exactly once (ref-guarded);
+      KeyboardAvoidingView + ScrollView + safe-area padding.
+
+[5.5] SELF-REVIEW FIXES before testing: dropped redundant label, moved the
+      onLayout handler to the right section, replaced an eslint-disable with a
+      didSyncBudget ref guard, removed a pointless ternary and the unused
+      Platform import.
+
+[5.6] TYPE ERROR FOUND AND FIXED: RN 0.88 types the ScrollView ref as
+      ScrollViewInstance, not ScrollView (checked in
+      node_modules/react-native/types_generated/.../ScrollView.d.ts).
+
+[5.7] VERIFICATION
+        npx tsc --noEmit      -> only the 3 pre-existing errors
+        npx eslint (all files) -> clean (1 pre-existing error in the untouched
+                                  use-color-scheme.web.ts)
+
+[5.8] RUNTIME SMOKE TEST - started `CI=1 npx expo start --web --port 8081`
+      in the background. The desktop browser tool was unavailable (no browser
+      in this environment), so the bundles were fetched from Metro directly,
+      using the Windows host IP (default gateway) since localhost from WSL
+      does not reach it:
+
+        http://$HOST:8081/node_modules/expo-router/entry.bundle?
+          platform=web|ios|android&dev=true&hot=false&lazy=true&...
+
+      TEST RESULTS
+      ---------------------------------------------------------------------
+      GET / (root HTML)                -> 200
+      web bundle                       -> 200
+      ios bundle                       -> 200
+      android bundle                   -> 200
+      UnableToResolve / SyntaxError    -> 0 real hits (matches were library
+                                          code; a broken bundle returns 500)
+      Temp bundle files                -> deleted afterwards
+
+
+--------------------------------------------------------------------------------
+STEP 6 - Single-screen navigation (user: "go onto step 5 now")
+--------------------------------------------------------------------------------
+[6.1] FETCHED the Expo Router Stack docs (per AGENTS.md) and grepped src/ for
+      every reference to app-tabs / tabIcons / explore / BottomTabInset to get
+      an exact deletion list.
+
+[6.2] EDITED src/app/_layout.tsx - AppTabs (NativeTabs) replaced with
+      <Stack screenOptions={{ headerShown: false }}> containing just `index`.
+      Kept the splash overlay and ThemeProvider.
+
+[6.3] DELETED (after verifying nothing else referenced them)
+        src/app/explore.tsx
+        src/components/app-tabs.tsx
+        src/components/app-tabs.web.tsx
+        assets/images/tabIcons/       (6 PNGs: home/explore @1x/@2x/@3x)
+
+[6.4] REMOVED the now-dead tab padding
+        index.tsx  paddingBottom: BottomTabInset + Spacing.six -> Spacing.six
+        theme.ts   deleted the BottomTabInset constant
+      Re-grepped src/ -> zero matches; .expo/types/router.d.ts had no stale
+      route types.
+
+[6.5] TYPECHECK NOW GOES TO ZERO ERRORS - tsc exit 0:
+        - deleting app-tabs.web.tsx removed one pre-existing error
+        - Metro's dev server generated expo-env.d.ts with Expo's CSS-module
+          declarations, clearing the other two
+      (npx tsc --noEmit confirmed exit 0.)
+
+[6.6] BUNDLE RE-CHECK (web / ios / android) -> 200 on all three. Content check
+      against the synchronous-route bundle:
+        present  "Monthly Budget", "Money left over", "Over budget by",
+                 "Add expense"
+        absent   starter strings ("This starter app includes example")
+      NativeTabs still appears ~45x in the bundle = expo-router's own library
+      export; src/ has zero references.
+
+
+--------------------------------------------------------------------------------
+STEP 7 - Final verification pass (user: "yes")
+--------------------------------------------------------------------------------
+[7.1] CHECK RESULTS
+      ---------------------------------------------------------------------
+      npx tsc --noEmit                 -> exit 0, ZERO errors
+      npx eslint src/                  -> new code clean (1 pre-existing error
+                                           in untouched use-color-scheme.web.ts)
+      logic tests (2 suites: calculations + sanitize/persistence) -> all pass
+      Metro bundles web/ios/android    -> HTTP 200 on all three
+      content check                    -> app code in bundle, starter gone
+
+[7.2] RAN `npx expo-doctor` -> 2 findings:
+        - ".expo not gitignored" = FALSE POSITIVE. It IS in .gitignore;
+          `git check-ignore -v .expo` confirms it. Doctor mis-reports because
+          the git repository root is the entire Windows user profile (the
+          whole project is untracked: `?? ./`).
+        - 6 packages slightly behind the SDK (expo 58.0.26 -> ~58.1.0,
+          expo-router 58.0.32 -> ~58.0.33, + 4 patches).
+          ASKED the user -> USER CHOSE "Leave versions as-is".
+          expo stays at 58.0.26.
+
+[7.3] RE-RAN both logic test suites + the three-platform bundle check ->
+      all green. Final summary delivered 18:46.
+
+
+--------------------------------------------------------------------------------
+FILES CREATED
+--------------------------------------------------------------------------------
+  college-budget-manager/src/lib/budget.ts        model, math, validation,
+                                                   sanitizeState
+  college-budget-manager/src/hooks/use-budget.ts  AsyncStorage persistence
+  college-budget-manager/src/components/money-input.tsx
+  college-budget-manager/src/components/expense-form.tsx
+  college-budget-manager/src/components/expense-list.tsx
+  college-budget-manager/src/components/results-card.tsx
+  college-budget-manager/eslint.config.js         bootstrapped by `expo lint`
+
+FILES MODIFIED
+  college-budget-manager/src/app/index.tsx        rewritten as Budget screen
+  college-budget-manager/src/app/_layout.tsx      AppTabs -> Stack
+  college-budget-manager/src/constants/theme.ts   success/danger/accent/onAccent,
+                                                  BottomTabInset removed
+  college-budget-manager/package.json             async-storage 2.2.0,
+                                                  eslint 9 + eslint-config-expo
+  college-budget-manager/package-lock.json
+  college-budget-manager/expo-env.d.ts            generated by Metro (keeps
+                                                  tsc at zero errors)
+
+DELETED
+  college-budget-manager/src/app/explore.tsx
+  college-budget-manager/src/components/app-tabs.tsx
+  college-budget-manager/src/components/app-tabs.web.tsx
+  college-budget-manager/assets/images/tabIcons/  (6 PNGs)
+
+NOT CHANGED
+  The Express/Prisma backend at the project root was read but not modified.
+
+
+--------------------------------------------------------------------------------
+OPEN ITEMS / NOTES
+--------------------------------------------------------------------------------
+  - NOTHING IS COMMITTED. The git repository root is the whole user profile,
+    and college-budget-manager/ is entirely untracked (`?? ./`). Run a real
+    commit before the work is at risk.
+  - The Metro dev server started at 18:08 was left running on port 8081 at
+    the end of the session; it is NOT running now (no listener on 8081).
+  - No simulator / device / Expo Go run - verification stopped at bundle
+    compile + logic tests. Nobody has visually looked at the screen yet.
+  - Dead starter components still present: web-badge, external-link, hint-row,
+    ui/collapsible (and their theme/hook helpers). Harmless; can be deleted in
+    a final pass.
+  - expo-doctor's 6-package drift was deliberately left alone (user's call).
+    Re-check with `npx expo install --check` later.
+  - The two node test scripts (test.js, test2.js) were temporary and were
+    deleted with their temp folders - they are not in the repo, so the logic
+    tests cannot be re-run without recreating them.
+  - Only route is `index` - no About/second screen exists (explore.tsx was
+    removed rather than repurposed).
+  - Backend/login sync, multi-month history, and charts were explicitly out
+    of scope.
+  - All money math rounds to cents after every operation; there is still no
+    server-side persistence, so data lives only on the device.
+
+================================================================================
+END OF LOG
+================================================================================

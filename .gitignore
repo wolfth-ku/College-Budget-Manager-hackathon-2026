@@ -1,0 +1,15 @@
+node_modules
+# Keep environment variables out of version control
+.env
+
+/generated/prisma
+/dist
+
+# SQLite database file
+*.db
+*.db-journal
+
+# Expo / build artifacts
+.expo/
+*.tsbuildinfo
+.DS_Store
